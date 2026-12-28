@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -38,21 +40,28 @@ var (
 	host       = os.Getenv("BLUEPRINT_DB_HOST")
 	schema     = os.Getenv("BLUEPRINT_DB_SCHEMA")
 	dbInstance *service
+	dbOnce     sync.Once
 )
 
 func New() Service {
-	// Reuse Connection
-	if dbInstance != nil {
-		return dbInstance
-	}
-	connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable&search_path=%s", username, password, host, port, database, schema)
-	db, err := sqlx.Open("pgx", connStr)
-	if err != nil {
-		log.Fatal(err)
-	}
-	dbInstance = &service{
-		db: db,
-	}
+	// Reuse Connection (sync.Once makes lazy initialization race-free).
+	dbOnce.Do(func() {
+		// TLS is opt-out rather than opt-in: connections are encrypted unless
+		// the operator explicitly sets DB_SSL_MODE=disable (e.g. local dev).
+		sslMode := os.Getenv("DB_SSL_MODE")
+		if sslMode == "" {
+			sslMode = "require"
+		}
+
+		connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s&search_path=%s",
+			url.QueryEscape(username), url.QueryEscape(password), host, port, database, sslMode, schema)
+
+		db, err := sqlx.Open("pgx", connStr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		dbInstance = &service{db: db}
+	})
 	return dbInstance
 }
 
@@ -69,7 +78,9 @@ func (s *service) Health() map[string]string {
 	if err != nil {
 		stats["status"] = "down"
 		stats["error"] = fmt.Sprintf("db down: %v", err)
-		log.Fatalf("db down: %v", err) // Log the error and terminate the program
+		// A transient DB failure must NOT kill the process; report it and let
+		// the caller (health endpoint / orchestrator) decide what to do.
+		log.Printf("db health check failed: %v", err)
 		return stats
 	}
 

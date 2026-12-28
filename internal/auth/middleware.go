@@ -5,6 +5,9 @@ import (
 	"context"
 	"net/http"
 	"strings"
+
+	"github.com/go-chi/chi/v5"
+	"golang.org/x/time/rate"
 )
 
 type ctxKey struct{}
@@ -20,6 +23,35 @@ func UserID(ctx context.Context) (string, bool) {
 
 func UserIDFromRequest(r *http.Request) (string, bool) {
 	return UserID(r.Context())
+}
+
+// rateLimit protects credential endpoints from brute-force attacks by
+// limiting requests per client IP.
+func rateLimit(limit rate.Limit, burst int) func(http.Handler) http.Handler {
+	limiters := make(map[string]*rate.Limiter)
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ip := r.RemoteAddr
+			if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
+				ip = strings.TrimSpace(strings.Split(fwd, ",")[0])
+			}
+
+			limiter, ok := limiters[ip]
+			if !ok {
+				limiter = rate.NewLimiter(limit, burst)
+				limiters[ip] = limiter
+			}
+
+			if !limiter.Allow() {
+				w.Header().Set("Retry-After", "30")
+				respond.Error(w, http.StatusTooManyRequests, "Too many requests, please slow down")
+				return
+			}
+
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 func AuthMiddleware(next http.Handler) http.Handler {
@@ -38,7 +70,7 @@ func AuthMiddleware(next http.Handler) http.Handler {
 		}
 
 		if tokenString == "" {
-			cookie, err := r.Cookie("access_token")
+			cookie, err := r.Cookie(CookieAccess)
 			if err == nil && cookie.Value != "" {
 				tokenString = cookie.Value
 			}
@@ -55,7 +87,7 @@ func AuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		if claims.Type == TokenTypeRefresh {
+		if claims.Type != TokenTypeAccess {
 			respond.Error(w, http.StatusUnauthorized, "Access token required")
 			return
 		}

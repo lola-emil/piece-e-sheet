@@ -46,7 +46,16 @@ func main() {
 		log.Println("Warning: No .env file found. Relying on system environment variables.")
 	}
 
-	auth.InitOAuthConfig()
+	// Initialize the JWT signing secret BEFORE anything that issues or
+	// validates tokens (previously it was read at package init, when the
+	// environment had not been loaded yet, leaving an empty secret).
+	if err := auth.InitJWTSecret(); err != nil {
+		log.Fatalf("failed to initialize JWT secret: %v", err)
+	}
+
+	if err := auth.InitOAuthConfig(); err != nil {
+		log.Fatalf("failed to initialize OAuth config: %v", err)
+	}
 
 	decimal.MarshalJSONWithoutQuotes = true
 
